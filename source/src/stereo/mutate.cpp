@@ -1,4 +1,5 @@
 #include "mutate.h"
+#include "compasshead.h"  // D-338
 #include "../core/addr.h"
 #include "r1.h"
 #include "../core/detour.h"
@@ -576,6 +577,67 @@ void UiScaleView(uint8_t* view) {
 // game saves it - the old builds' F1 value got saved that way and came back in third person as "Touch". A 2 found in
 // combat_hud_restore (or, until the pause menu is first opened, in the byte outside F1) is taken as that leftover once
 // (gowvr.ini combat_hud_v262): the player's setting becomes On
+// D-338 (owner 2026-12-09: "can you port over to gow 2018 vr mod these things from this mod: ... +compass ui shows where im
+// looking in vr (third person or first person)" - the GoW Ragnarok VR mod's compass by the head): the HUD compass' layout
+// sub_1408aa670 reads the output camera's matrix once, inline - `mov rax, [0x1422a93d0]` at 0x1408aa76d, then its rows
+// + 0xaa0 .. + 0xadf (stereo/compasshead.h: the decompile). Its entry hook points that one read (a stub, compasshead.h
+// CompassStubBytes) at the head camera for the call (HeadCameraForUi: view A's head camera this frame - in first person at
+// Kratos' eyes, in third person the game's camera with the head's look in it), kept level, at the head's place: the bar and
+// its markers turn with the head. Every other reader of the camera keeps the game's. No fresh head camera (VR off, a 2D
+// screen) = the game's. gowvr.ini compass_head 0 = the game camera's (read live). D-311's Always / Head (when it shows) is
+// unchanged
+constexpr HookSite kCompassLayout{"CompassLayout", 0x1408aa670, 6,
+    {0x48, 0x8b, 0xc4, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xa8, 0x08}};
+constexpr HookSite kCompassCamRead{"CompassCameraRead", 0x1408aa76d, 7,
+    {0x48, 0x8b, 0x05, 0x5c, 0xec, 0x9f, 0x01, 0x0f, 0x10, 0x80, 0xa0, 0x0a, 0x00, 0x00, 0x0f, 0x29}};
+constexpr uint64_t kOutputCameraPtr = 0x1422a93d0;  // ADDR-009 (the camera system; + 0xaa0 its world matrix)
+using PFN_CompassLayout = void(__fastcall*)(void*, void*, void*, void*);
+PFN_CompassLayout o_CompassLayout = nullptr;
+alignas(16) float g_compassMat[16];        // the head's level matrix (the layout copies it at once, on its own thread)
+volatile uint64_t g_compassCamBase = 0;    // the stub's slot: g_compassMat - 0xaa0 during a call by the head, 0 = the game's
+std::atomic<uint32_t> g_compassHead{0}, g_compassGame{0};
+bool CompassGameMatSeh(const uint8_t* cam, float* out) {
+    __try {
+        memcpy(out, cam + 0xaa0, 16 * sizeof(float));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+void __fastcall hk_CompassLayout(void* a, void* b, void* c, void* d) {
+    static ULONGLONG readAt = 0;
+    static bool on = true;
+    if (const ULONGLONG t = GetTickCount64(); !readAt || t - readAt > 1000) {
+        readAt = t;
+        const bool was = on;
+        on = config::GetFloat("compass_head", 1.f) > 0.5f;
+        if (was != on) Log("compass: %s (compass_head)", on ? "follows the head" : "the game camera's again");
+    }
+    Mat4 h;
+    float tx = 0.f, ty = 0.f, game[16];
+    bool byHead = false;
+    if (on && HeadCameraForUi(&h, &tx, &ty)) {
+        const uintptr_t slot = GameVa(kOutputCameraPtr);
+        const uint8_t* cam = slot ? *(const uint8_t* const*)slot : nullptr;
+        byHead = cam && CompassGameMatSeh(cam, game) && CompassHeadMatrix(game, &h.m[0][0], g_compassMat);
+    }
+    if (byHead) {
+        g_compassCamBase = (uint64_t)(uintptr_t)g_compassMat - 0xaa0;
+        const uint32_t n = g_compassHead.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || n % 5400 == 0) {
+            float gx = 0.f, gz = -1.f, hx = 0.f, hz = -1.f;
+            CompassHeading(game, &gx, &gz);
+            CompassHeading(g_compassMat, &hx, &hz);
+            Log("compass: the HUD compass reads where the head looks - head bearing %.0f deg, the game camera's %.0f deg (%u "
+                "layouts by the head, %u by the game camera)", atan2f(hx, -hz) * 57.2958f, atan2f(gx, -gz) * 57.2958f, n,
+                g_compassGame.load());
+        }
+    } else {
+        g_compassGame.fetch_add(1, std::memory_order_relaxed);
+    }
+    o_CompassLayout(a, b, c, d);
+    g_compassCamBase = 0;
+}
 // D-311 (owner: "add an option in VR settings: Compass (first person) Always / Head - with Head it only displays the
 // compass UI as long as you hold the left hand near the left side of your head"; "Always should just be the game's
 // normal rendering"). STATIC - r_ui.wad mainhud.lua (Lua 5.2 bytecode read with tools/re/_luadis.py): UpdateCompass =
@@ -1179,6 +1241,19 @@ bool InstallMutationHooks() {
     bool b = DetourInstall(kViewUpdate, (void*)&hk_ViewUpdate, (void**)&o_ViewUpdate);
     bool c = DetourInstall(kRenderViewBuild, (void*)&hk_RVBuild, (void**)&o_RVBuild);
     done = a && b && c;
+    static bool compassTried = false;  // D-338 (once; not needed for the view: a failure leaves the game camera's compass)
+    if (!compassTried) {
+        compassTried = true;
+        const bool lay = DetourInstall(kCompassLayout, (void*)&hk_CompassLayout, (void**)&o_CompassLayout);
+        bool rd = false;
+        if (lay && GameVa(kOutputCameraPtr)) {
+            uint8_t stub[kCompassStubLen];
+            const int n = CompassStubBytes((uint64_t)(uintptr_t)&g_compassCamBase, (uint64_t)GameVa(kOutputCameraPtr), stub);
+            rd = DetourStub(kCompassCamRead, stub, n);
+        }
+        Log("compass: the HUD compass' layout %s, its camera read %s (in VR it reads where the head looks; compass_head 0 = the "
+            "game camera's, D-338)", lay ? "taken over" : "NOT taken over", rd ? "taken over" : "NOT taken over");
+    }
     if (g_audioHeadF1 < 0) {  // D-159 (not needed for the view: a failure only leaves the game's listener)
         g_audioHeadF1 = config::GetFloat("audio_head_f1", 1.f) > 0.5f ? 1 : 0;
         g_audioHeadF3 = config::GetFloat("audio_head_f3", 1.f) > 0.5f ? 1 : 0;
@@ -1455,6 +1530,13 @@ void HeadCameraIntoViewA(uint8_t* view) {
     }
     HeadcamLockPosition(false);  // (pinning the view to the head was the wrong model: the body follows the head)
     Mat4 base = g_fpBaseValid ? g_fpBase : (level ? Level(c) : c);
+    // [ROOMSCALE 2026-12-09] Detroit VR's body under the head (fp/body.cpp BodyHeadAsk; ported from the GoW Ragnarok VR mod):
+    // the headset's offset from its re-centered place at a neck point (a head turn is no lean) - its horizontal part moves the
+    // drawn body, going lower crouches it. Gameplay F1 with the body turning with the head; never in the boat, a cutscene, a
+    // body-locked interaction or climbing / rowing by hand. Before the walls' push (WallsHead below). Reverse:
+    // docs/reverse_bodyfollow_20261209/README.md
+    fp::BodyHeadAsk(center, base, g_fpBaseValid && fp::FpMode() == 1 && !fp::InBoat() && !fp::InCinematic() &&
+                                      !fp::ContextBodyLocked() && !fp::ManualClimbActive() && !fp::ManualRowActive());
     // D-160: gameplay F1 - the head (and below the hands) stop at walls between Kratos' eye point and them
     const bool wallsOn = g_fpBaseValid && fp::FpMode() == 1 && !fp::InBoat() && !fp::InCinematic();
     if (wallsOn) fp::WallsHead(center, base);

@@ -15,6 +15,7 @@
 #include "../fp/combat.h"
 #include "../fp/body.h"
 #include "panel.h"
+#include "screenproj.h"  // D-341
 #include "../stereo/sharpui.h"
 #include <windows.h>
 #include <d3d11_1.h>
@@ -175,6 +176,14 @@ ID3D11PixelShader* g_psCrop = nullptr;  // the eye blit cropped to the eye's own
 ID3D11Buffer* g_cropCb = nullptr;
 ID3D11PixelShader* g_psReproj = nullptr;  // D-310: AFR's stale eye turned to this frame's orientation (g_reprojCb)
 ID3D11Buffer* g_reprojCb = nullptr;
+// D-341: the flat 2D screen drawn into the eye images (ps_screen, its constants g_screenCb = screenproj.h Params); the game
+// frame copied into g_scrTex (with its own mip chain where the format allows) so the eye images sample it without shimmer
+ID3D11PixelShader* g_psScreen = nullptr;
+ID3D11Buffer* g_screenCb = nullptr;
+ID3D11Texture2D* g_scrTex = nullptr;
+ID3D11ShaderResourceView* g_scrSrv = nullptr;
+D3D11_TEXTURE2D_DESC g_scrDesc{};
+bool g_scrMips = false;
 ID3D11PixelShader* g_psVig = nullptr;      // D-267: the low-health vignette over an eye image
 ID3D11Buffer* g_vigCb = nullptr;           // its constants (b1: the eye's fov tangents; strength, angles, red)
 ID3D11BlendState* g_blendPremul = nullptr;  // premultiplied "over" (the vignette)
@@ -809,6 +818,22 @@ float4 ps_vig(V i) : SV_Target {
     float a = vigPar.x * smoothstep(vigPar.y, vigPar.z, ang);
     return float4(lin(float3(vigPar.w, 0.01, 0.01)) * a, a);
 }
+// D-341: the flat 2D screen in an eye image, as the OpenXR quad layer would show it (screenproj.h ScreenUv, line for line):
+// output pixel -> its direction in the eye (frustum tangents) -> the reference space (eye rotation rows) -> where that ray
+// meets the screen's plane -> the screen picture's uv (X / Y = the screen's axes per metre of its size); black elsewhere
+cbuffer Screen : register(b0) { float4 scTan; float4 scR0; float4 scR1; float4 scR2; float4 scEye; float4 scC; float4 scX; float4 scY; };
+float4 ps_screen(V i) : SV_Target {
+    const float3 d = float3(lerp(scTan.x, scTan.y, i.uv.x), lerp(scTan.z, scTan.w, i.uv.y), -1.0);
+    const float3 w = float3(dot(scR0.xyz, d), dot(scR1.xyz, d), dot(scR2.xyz, d));
+    const float3 n = cross(scX.xyz, scY.xyz);
+    const float den = dot(n, w);
+    const float t = abs(den) > 1e-12 ? dot(n, scC.xyz - scEye.xyz) / den : -1.0;
+    const float3 h = scEye.xyz + t * w - scC.xyz;
+    const float2 uv = float2(0.5 + dot(scX.xyz, h), 0.5 - dot(scY.xyz, h));
+    const float2 gx = ddx(uv), gy = ddy(uv);  // (before the branch: the mip level from the screen's size in this eye)
+    if (!(t > 0.0) || any(uv < 0.0) || any(uv > 1.0)) return float4(0, 0, 0, 1);
+    return float4(lin(dither(saturate(src.SampleGrad(smp, uv, gx, gy).rgb), i.pos.xy)), 1);
+}
 float4 ps_hud(V i) : SV_Target {
     float4 c = src.Sample(smp, i.uv);
     float a = saturate(c.a);
@@ -882,6 +907,18 @@ bool CreateBlit() {
     D3D11_BUFFER_DESC rbd{80, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     if (g_psReproj && FAILED(g_dev->CreateBuffer(&rbd, nullptr, &g_reprojCb))) g_reprojCb = nullptr;
     if (!g_psReproj || !g_reprojCb) Log("xr: AFR reprojection shader unavailable (D-310)");
+    {   // D-341
+        ID3DBlob* sb = nullptr;
+        if (SUCCEEDED(compile(kShader, sizeof(kShader) - 1, "blit", defs, nullptr, "ps_screen", "ps_5_0", 0, 0, &sb, &err))) {
+            if (FAILED(g_dev->CreatePixelShader(sb->GetBufferPointer(), sb->GetBufferSize(), nullptr, &g_psScreen))) g_psScreen = nullptr;
+            sb->Release();
+        } else {
+            Log("xr: 2D screen shader compile failed: %s", err ? (const char*)err->GetBufferPointer() : "?");
+        }
+        D3D11_BUFFER_DESC sd2{128, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (g_psScreen && FAILED(g_dev->CreateBuffer(&sd2, nullptr, &g_screenCb))) g_screenCb = nullptr;
+        if (!g_psScreen || !g_screenCb) Log("xr: 2D screen shader unavailable - the 2D screen stays a quad layer (D-341)");
+    }
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -1354,6 +1391,72 @@ void PlaceQuad() {
     Log("xr: screen placed %.2f m ahead (yaw %.0f deg, height %.2f)", dist, yaw * 57.2958f, g_quadPose.position.y);
 }
 
+// D-341 (owner 2026-12-10: "2D lag" / "old frames in 2D" on SteamVR OpenXR 2.19.6, gone on 2.18.4 with the same mod build): the
+// 2D screen was the only frame with nothing but a quad layer. Now the game frame `bb` is drawn into both eye images where
+// the quad layer would have put it (screenproj.h; tools/screenprojtest) - g_quadPose, width x height m, black around it -
+// and `pv` gets each eye's located pose / frustum: the frame is a projection layer like every 3D frame. False = not drawn
+// (the caller submits no layer, as a failed screen frame did before)
+bool ScreenIntoEyes(ID3D11DeviceContext1* ctx, ID3D11Texture2D* bb, float width, float height,
+                    XrCompositionLayerProjectionView pv[2]) {
+    D3D11_TEXTURE2D_DESC bd{};
+    bb->GetDesc(&bd);
+    if (bd.SampleDesc.Count != 1 || bd.ArraySize != 1 || !bd.Width || !bd.Height) return false;
+    if (!g_scrTex || g_scrDesc.Width != bd.Width || g_scrDesc.Height != bd.Height || g_scrDesc.Format != bd.Format) {
+        if (g_scrSrv) { g_scrSrv->Release(); g_scrSrv = nullptr; }
+        if (g_scrTex) { g_scrTex->Release(); g_scrTex = nullptr; }
+        g_scrDesc = {};
+        UINT sup = 0;
+        const bool mips = SUCCEEDED(g_dev->CheckFormatSupport(bd.Format, &sup)) && (sup & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) &&
+                          (sup & D3D11_FORMAT_SUPPORT_RENDER_TARGET);
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = bd.Width;
+        d.Height = bd.Height;
+        d.MipLevels = mips ? 0 : 1;  // (0 = the whole chain)
+        d.ArraySize = 1;
+        d.Format = bd.Format;
+        d.SampleDesc = {1, 0};
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE | (mips ? D3D11_BIND_RENDER_TARGET : 0);
+        d.MiscFlags = mips ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
+        if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &g_scrTex)) ||
+            FAILED(g_dev->CreateShaderResourceView(g_scrTex, nullptr, &g_scrSrv))) {
+            Log("xr: 2D screen copy %ux%u fmt=%d failed - the 2D screen as a quad layer (D-341)", bd.Width, bd.Height, (int)bd.Format);
+            if (g_scrTex) { g_scrTex->Release(); g_scrTex = nullptr; }
+            return false;
+        }
+        g_scrDesc = bd;
+        g_scrMips = mips;
+        Log("xr: 2D screen drawn into the eye images (a projection layer, no quad-only frames - D-341): game frame %ux%u fmt=%d, "
+            "%s", bd.Width, bd.Height, (int)bd.Format, mips ? "with its mip chain" : "no mip chain (format)");
+    }
+    ctx->CopySubresourceRegion(g_scrTex, 0, 0, 0, 0, bb, 0, nullptr);
+    if (g_scrMips) ctx->GenerateMips(g_scrSrv);
+    screenproj::Pose scr{};
+    scr.q[0] = g_quadPose.orientation.x; scr.q[1] = g_quadPose.orientation.y;
+    scr.q[2] = g_quadPose.orientation.z; scr.q[3] = g_quadPose.orientation.w;
+    scr.p[0] = g_quadPose.position.x; scr.p[1] = g_quadPose.position.y; scr.p[2] = g_quadPose.position.z;
+    for (int e = 0; e < 2; ++e) {
+        EyeSwap& s = g_eye[e];
+        const int idx = AcquireReady(s, e ? "eye 1" : "eye 0");  // D-110
+        if (idx < 0) return false;
+        const XrView& v = g_views[e];
+        screenproj::Pose eye{};
+        eye.q[0] = v.pose.orientation.x; eye.q[1] = v.pose.orientation.y;
+        eye.q[2] = v.pose.orientation.z; eye.q[3] = v.pose.orientation.w;
+        eye.p[0] = v.pose.position.x; eye.p[1] = v.pose.position.y; eye.p[2] = v.pose.position.z;
+        const screenproj::Tan t{tanf(v.fov.angleLeft), tanf(v.fov.angleRight), tanf(v.fov.angleUp), tanf(v.fov.angleDown)};
+        const screenproj::Params P = screenproj::Make(eye, t, scr, width, height);
+        ctx->UpdateSubresource(g_screenCb, 0, nullptr, P.v, 0, 0);
+        BlitSrv(ctx, g_scrSrv, g_psScreen, s.rtvs[idx], s.w, s.h, g_screenCb);
+        ReleaseImage(s);
+        pv[e] = XrCompositionLayerProjectionView{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+        pv[e].pose = v.pose;
+        pv[e].fov = v.fov;
+        pv[e].subImage = {s.sc, {{0, 0}, {(int32_t)s.w, (int32_t)s.h}}, 0};
+    }
+    return true;
+}
+
 // D-110 (code audit H2): everything that belongs to the session, destroyed so a new one can be built - VR turned off,
 // a failed / partial CreateSession, or the runtime ending the session (LOSS_PENDING / EXITING / SESSION_LOST). With
 // dropInstance the instance and its actions go too (SteamVR restarted: the old instance is lost). Render thread.
@@ -1788,27 +1891,46 @@ void EndFrame(ID3D11DeviceContext1* ctx, IDXGISwapChain* sc, ID3D11Texture2D* ey
         }
         D3D11_TEXTURE2D_DESC bd{};
         bb->GetDesc(&bd);
-        bool ok = g_frame.shouldRender && g_viewsValid && EnsureQuadSwapchain(bd.Width, bd.Height);
+        // D-097 (owner: "make the flat screen in the black void bigger"): 3.4 m at 2.2 m (~75 deg wide; was 2.4 m, ~57 deg)
+        static const float width = config::GetFloat("screen_width", 3.4f);
+        // D-341: the screen drawn into the eye images (a projection layer - SteamVR 2.19 lags on quad-only frames).
+        // gowvr.ini screen_projection 0 = the quad layer as before (read live)
+        static ULONGLONG projReadAt = 0;
+        static bool projCfg = true;
+        if (const ULONGLONG tn = GetTickCount64(); !projReadAt || tn - projReadAt > 1000) {
+            projReadAt = tn;
+            const bool was = projCfg;
+            projCfg = config::GetFloat("screen_projection", 1.f) > 0.5f;
+            if (was != projCfg) Log("xr: 2D screen %s (screen_projection)", projCfg ? "in the eye images" : "as a quad layer");
+        }
+        const bool proj = projCfg && g_psScreen && g_screenCb && bd.Width && bd.Height;
+        const float height = proj ? width * (float)bd.Height / (float)bd.Width : 0.f;
+        XrCompositionLayerProjectionView spv[2] = {};
+        bool ok = g_frame.shouldRender && g_viewsValid && (proj || EnsureQuadSwapchain(bd.Width, bd.Height));
         if (ok) {
             // D-085 (owner: "on recenters the screen in floating space recenters bad, a bit too much to the right"):
             // re-placed on the head camera's recenter COUNT, which only moves while the head camera runs - not while the
             // 2D screen shows; a SteamVR recenter then moved the space under a screen left at its old coordinates.
             // Now F8 and a runtime recenter (once its new space is in effect, PollEvents) flag a re-placement
             if (!g_quadPlaced || g_monoRun == (g_haveLastPv ? 3 : 1) || g_quadReplace.exchange(false)) PlaceQuad();
-            const int idx = AcquireReady(g_quad, "screen");  // D-110
-            ok = idx >= 0;
-            if (ok) {
-                Blit(ctx, bb, g_quad.rtvs[idx], g_quad.w, g_quad.h);
-                ReleaseImage(g_quad);
+            if (proj) {
+                ok = ScreenIntoEyes(ctx, bb, width, height, spv);
+            } else {
+                const int idx = AcquireReady(g_quad, "screen");  // D-110
+                ok = idx >= 0;
+                if (ok) {
+                    Blit(ctx, bb, g_quad.rtvs[idx], g_quad.w, g_quad.h);
+                    ReleaseImage(g_quad);
+                }
             }
         }
         bb->Release();
-        // D-097 (owner: "make the flat screen in the black void bigger"): 3.4 m at 2.2 m (~75 deg wide; was 2.4 m, ~57 deg)
-        static const float width = config::GetFloat("screen_width", 3.4f);
         XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD, nullptr, 0, g_space, XR_EYE_VISIBILITY_BOTH,
                                     {g_quad.sc, {{0, 0}, {(int32_t)g_quad.w, (int32_t)g_quad.h}}, 0}, g_quadPose,
                                     {width, g_quad.w ? width * (float)g_quad.h / (float)g_quad.w : width * 0.5625f}};
-        const XrBaseHeader* layers[3] = {(const XrBaseHeader*)&quad, nullptr, nullptr};
+        XrCompositionLayerProjection screenProj{XR_TYPE_COMPOSITION_LAYER_PROJECTION, nullptr, 0, g_space, 2, spv};
+        const XrBaseHeader* layers[3] = {proj ? (const XrBaseHeader*)&screenProj : (const XrBaseHeader*)&quad, nullptr,
+                                         nullptr};
         uint32_t nLayers = ok ? 1u : 0u;
         // the VR settings panel next to the screen while the pause menu is open (panel.cpp)
         XrCompositionLayerQuad panelQ{XR_TYPE_COMPOSITION_LAYER_QUAD}, cursorQ{XR_TYPE_COMPOSITION_LAYER_QUAD};
@@ -1848,9 +1970,15 @@ void EndFrame(ID3D11DeviceContext1* ctx, IDXGISwapChain* sc, ID3D11Texture2D* ey
         XrResult r = xrEndFrame(g_sess, &fe);
         NoteLoss(r);  // D-110
         if (!Succeeded(r)) Log("xr: xrEndFrame %s", ResultStr(r).c_str());
-        else if (ok) { ++g_submitted; g_lastQuadLayer = quad; g_lastKind = kLastQuad; }
+        else if (ok && proj) {  // D-341: a switch frame repeats this projection (HoldSwitchFrame)
+            ++g_submitted;
+            memcpy(g_lastPv, spv, sizeof(g_lastPv));
+            g_haveLastPv = true;
+            g_lastKind = kLastProjection;
+        } else if (ok) { ++g_submitted; g_lastQuadLayer = quad; g_lastKind = kLastQuad; }
         if (ok && (++g_quadFrames == 1 || g_quadFrames % 900 == 0))
-            Log("xr: flat frame as a screen #%llu (%.1f m wide)", (unsigned long long)g_quadFrames.load(), width);
+            Log("xr: flat frame as a screen #%llu (%.1f m wide, %s)", (unsigned long long)g_quadFrames.load(), width,
+                proj ? "in the eye images" : "a quad layer");
         g_frameBegun = false;
         return;
     }

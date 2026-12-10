@@ -134,6 +134,9 @@ Most useful settings:
 | `render_size_auto` | 1 | The picture size matches what the headset asks for ("Auto" in the VR settings panel). 0 = use `render_size` |
 | `turn_snap` / `turn_speed` / `snap_turn_degrees` | 0 / 1.0 / 45 | First-person turning: smooth at a speed, or snap turns |
 | `walls_f1` | 1 | 0 = no wall collision in first person |
+| `body_follows_head` / `physical_crouch` | 1 / 1 | First person: Kratos' body moves with you when you lean or step (up to 0.5 m), and crouches with his legs bent when you crouch (0 = off) |
+| `screen_projection` | 1 | Menus, loading screens and videos: the flat screen drawn into the 3D picture (smooth on SteamVR 2.19). 0 = shown as a separate floating layer, as before v0.3.1 |
+| `compass_head` | 1 | The HUD compass shows where your head looks, in first and third person (0 = where the game's camera looks) |
 | `finisher_third_person` | 1 | Finishers play in third person (the game's own camera). 0 = in first person |
 | `first_person_walking` / `first_person_cutscenes` | 1 / 0 | First person while walking / in cutscenes when the game starts (after your save has loaded). Switching in game saves them |
 | `hud_layer` | 1 | 0 = the HUD drawn into the game's picture (less sharp), as before |

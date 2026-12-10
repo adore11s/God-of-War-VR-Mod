@@ -15,6 +15,7 @@
 #include "../stereo/mutate.h"
 #include "../stereo/r1.h"
 #include "../stereo/sharpui.h"
+#include "roomscalerules.h"  // [ROOMSCALE 2026-12-09]
 #include <algorithm>
 #include <cstdio>
 #include <atomic>
@@ -6724,6 +6725,210 @@ static void ShieldFold(uint8_t* skel) {
     }
 }
 
+// ---- [ROOMSCALE 2026-12-09] Detroit VR's body under the head (ported from the GoW Ragnarok VR mod; fp/roomscalerules.h) ----
+// The owner: "can you port over to gow 2018 vr mod these things from this mod: +body follows head and physical crouching". The
+// ask (BodyHeadAsk, the game thread) goes to the hero's world passes (job threads): the drawn root moved by the lean and down by
+// the drop before the pass, the legs bent back onto the floor after it. Reverse: docs/reverse_bodyfollow_20261209/README.md
+namespace {
+std::atomic<float> g_rsLeanX{0.f}, g_rsLeanZ{0.f}, g_rsCrouch{0.f};  // the latest ask: the lean (world m), the drop asked for (m)
+std::atomic<ULONGLONG> g_rsAskAt{0};                                  // when it was published (0 = never)
+std::atomic<float> g_rsLegLimit{roomscale::kCrouchMaxDrop};           // the legs' limit measured on the last fresh hero pass
+std::atomic<float> g_rsDropApplied{0.f};                              // the drop the last fresh hero pass put on the root
+std::atomic<bool> g_rsLegsBent{false};                                // the last pass wrote bent legs into the world cache
+std::atomic<uint32_t> g_rsLeanN{0}, g_rsDropN{0}, g_rsCapN{0}, g_rsBentN{0};  // the 10 s line
+std::atomic<float> g_rsLeanMax{0.f}, g_rsDropMax{0.f}, g_rsAskMax{0.f}, g_rsKneeMin{1.f};
+std::atomic<ULONGLONG> g_rsLogAt{0};
+void RsMax(std::atomic<float>& a, float v) {
+    float c = a.load();
+    while (v > c && !a.compare_exchange_weak(c, v)) {}
+}
+void RsMin(std::atomic<float>& a, float v) {
+    float c = a.load();
+    while (v < c && !a.compare_exchange_weak(c, v)) {}
+}
+// The legs: JO<Side>UpperLeg1 -> JO<Side>LowerLeg1 -> JO<Side>Ankle1 - on GoW 2018's Kratos 273 / 289 / 299 (left) and
+// 272 / 284 / 297 (right), thigh 0.48 / shin 0.485 m (gowvr_logs/kratos_tree.json, the owner's live dump; the same names and
+// hashes as on Ragnarok's rigs), and the joints under each hip (twists, toes, the leg armour: 15 / 10, every one recomputed by
+// the pass - flags & 0x43 == 0x43, gowvr_logs/physjoints.txt), rebuilt from this pass's locals on the bent leg
+constexpr uint64_t kRsHip[2] = {0x05c1013a10bd64fbull, 0xe783ffc2237c87fdull};
+constexpr uint64_t kRsKnee[2] = {0xa468a016804c74d7ull, 0x21f5fa8bcf6cde5cull};
+constexpr uint64_t kRsAnkle[2] = {0xdb45674570ee77c5ull, 0xc2724253fd17817dull};
+struct RsLegs {
+    uint8_t* skel = nullptr;
+    int n = 0;
+    bool ok = false;
+    int hip[2] = {-1, -1}, knee[2] = {-1, -1}, ankle[2] = {-1, -1}, hipParent[2] = {-1, -1};
+    int under[2][48] = {}, underParent[2][48] = {}, nUnder[2] = {0, 0};
+};
+RsLegs g_rsLegs;
+SRWLOCK g_rsLegsLock = SRWLOCK_INIT;
+int RsParent(uint8_t* skel, int j) { return (int)(int16_t)(*(uint64_t*)(*(uint8_t**)(skel + 0x20) + (size_t)j * 8) >> 48); }
+// the legs of this skeleton (found once per skeleton; ok false = not this rig's legs - nothing is bent)
+bool RsLegsOf(uint8_t* skel, RsLegs* out) {
+    const int n = (int)(uint16_t)*(int16_t*)(skel + 0x38);
+    AcquireSRWLockShared(&g_rsLegsLock);
+    const bool have = g_rsLegs.skel == skel && g_rsLegs.n == n;
+    if (have) *out = g_rsLegs;
+    ReleaseSRWLockShared(&g_rsLegsLock);
+    if (have) return true;
+    RsLegs L;
+    L.skel = skel;
+    L.n = n;
+    const uint64_t* h = *(const uint64_t**)(skel + 0x30);
+    if (h && n > 4 && n < 4096 && *(uint8_t**)(skel + 0x20)) {
+        for (int j = 1; j < n; ++j)
+            for (int s = 0; s < 2; ++s) {
+                if (h[j] == kRsHip[s]) L.hip[s] = j;
+                if (h[j] == kRsKnee[s]) L.knee[s] = j;
+                if (h[j] == kRsAnkle[s]) L.ankle[s] = j;
+            }
+        L.ok = true;
+        for (int s = 0; s < 2 && L.ok; ++s) {
+            L.ok = L.hip[s] > 0 && L.knee[s] > 0 && L.ankle[s] > 0 && RsParent(skel, L.knee[s]) == L.hip[s] &&
+                   RsParent(skel, L.ankle[s]) == L.knee[s];
+            if (!L.ok) break;
+            L.hipParent[s] = RsParent(skel, L.hip[s]);
+            L.ok = L.hipParent[s] >= 0 && L.hipParent[s] < L.hip[s];
+            for (int j = L.hip[s] + 1; j < n && L.ok; ++j) {  // (parents come before their children: index order)
+                if (j == L.knee[s] || j == L.ankle[s]) continue;
+                int k = j, guard = 0;
+                while (k > L.hip[s] && guard++ < 64) k = RsParent(skel, k);
+                if (k != L.hip[s]) continue;
+                const int p = RsParent(skel, j);
+                if (p >= j || L.nUnder[s] >= 48) { L.ok = false; break; }
+                L.underParent[s][L.nUnder[s]] = p;
+                L.under[s][L.nUnder[s]++] = j;
+            }
+        }
+    }
+    AcquireSRWLockExclusive(&g_rsLegsLock);
+    g_rsLegs = L;
+    ReleaseSRWLockExclusive(&g_rsLegsLock);
+    Log("fp: physical crouch - the legs %s (hips %d / %d, knees %d / %d, ankles %d / %d; %d / %d joints under them)",
+        L.ok ? "found" : "NOT found on this skeleton (no crouch)", L.hip[0], L.hip[1], L.knee[0], L.knee[1], L.ankle[0],
+        L.ankle[1], L.nUnder[0], L.nUnder[1]);
+    *out = L;
+    return true;
+}
+// a fresh hero pass, before it runs: the lean to add (world m) and the drop to put on the root (asked, capped by the legs'
+// limit of the last fresh pass); none when the ask is older than 250 ms (no head camera: VR off, a 2D screen)
+float RsAsk(float* lx, float* lz) {
+    *lx = *lz = 0.f;
+    const ULONGLONG at = g_rsAskAt.load();
+    if (!at || GetTickCount64() - at > 250) return 0.f;
+    const float x = g_rsLeanX.load(), z = g_rsLeanZ.load(), ask = g_rsCrouch.load();
+    if (std::isfinite(x) && std::isfinite(z)) {
+        *lx = x;
+        *lz = z;
+        const float l = sqrtf(x * x + z * z);
+        if (l > 0.01f) { ++g_rsLeanN; RsMax(g_rsLeanMax, l); }
+    }
+    if (!(ask > 0.f) || !std::isfinite(ask)) return 0.f;
+    const float drop = fminf(ask, fmaxf(g_rsLegLimit.load(), 0.f));
+    ++g_rsDropN;
+    RsMax(g_rsDropMax, drop);
+    RsMax(g_rsAskMax, ask);
+    if (drop < ask - 1e-3f) ++g_rsCapN;
+    return drop;
+}
+void RsLog() {
+    const ULONGLONG t = GetTickCount64();
+    ULONGLONG t0 = g_rsLogAt.load();
+    if (!t0) { g_rsLogAt = t; return; }
+    if (t - t0 < 10000 || !g_rsLogAt.compare_exchange_strong(t0, t)) return;
+    const uint32_t ln = g_rsLeanN.exchange(0), dn = g_rsDropN.exchange(0), cn = g_rsCapN.exchange(0), bn = g_rsBentN.exchange(0);
+    const float lm = g_rsLeanMax.exchange(0.f), dm = g_rsDropMax.exchange(0.f), am = g_rsAskMax.exchange(0.f),
+                km = g_rsKneeMin.exchange(1.f);
+    if (ln || dn || cn || bn)
+        Log("fp: the body follows the head, 10 s - moved by the lean in %u hero passes (up to %.2f m); crouched in %u (up to %.2f m, "
+            "asked up to %.2f, %u capped by the legs); %u legs bent back onto the floor (the knee at least %.2f m ahead of the "
+            "hip-ankle line)", ln, lm, dn, dm, am, cn, bn, bn ? km : 0.f);
+}
+// after a hero world pass (the root already down by `drop`): each leg from this pass's locals (hip = its local x the pelvis'
+// world, knee, ankle), the limit measured on it for the next pass (fresh passes), then bent back onto the floor (Detroit
+// solveCrouchLegs: the ankle up by the drop, thigh / shin lengths kept, the knee forward) and the joints under the hip rebuilt
+// from their locals on it. drop 0 after a bent pass: the legs written back unbent once (a pass that does not recompute them
+// would keep the bend)
+void RsBendLegs(uint8_t* skel, float drop, bool fresh, const float* root) {
+    const uint8_t* locs = t_passLocal;
+    if (!skel || !locs || !root) return;
+    const bool bent = g_rsLegsBent.load();
+    if (!(drop > 0.f) && !bent && !fresh) return;
+    RsLegs L;
+    if (!RsLegsOf(skel, &L) || !L.ok) return;
+    uint8_t* mats = *(uint8_t**)(skel + 0x58);
+    if (!mats) return;
+    const int n = L.n;
+    auto W = [&](int j) -> Mat4& { return *(Mat4*)(mats + ((size_t)n + j) * 0x40); };
+    auto Lc = [&](int j) -> const Mat4& { return *(const Mat4*)(locs + (size_t)j * 0x40); };
+    const uint8_t* fl = *(const uint8_t**)(skel + 0x60);
+    Mat4 H[2], K[2], A[2];
+    for (int s = 0; s < 2; ++s) {
+        H[s] = Mul(Lc(L.hip[s]), W(L.hipParent[s]));
+        K[s] = Mul(Lc(L.knee[s]), H[s]);
+        A[s] = Mul(Lc(L.ankle[s]), K[s]);
+    }
+    if (fresh) {
+        float limit = roomscale::kCrouchMaxDrop;
+        for (int s = 0; s < 2; ++s) limit = fminf(limit, roomscale::LegCrouchLimit(Pos(H[s]), Pos(K[s]), Pos(A[s])));
+        g_rsLegLimit = limit;
+    }
+    const bool bend = drop > 0.f && std::isfinite(drop);
+    if (!bend && !bent) return;
+    V3 fwd{-root[8], 0.f, -root[10]};  // (the root's forward, if the hips give none)
+    fwd = Norm(fwd, V3{0.f, 0.f, -1.f});
+    if (bend) roomscale::BodyForward(Pos(H[0]), Pos(H[1]), &fwd);
+    for (int s = 0; s < 2; ++s) {
+        Mat4 th = H[s], sh = K[s], ft = A[s];
+        float ahead = 0.f;
+        if (bend && roomscale::SolveCrouchLeg(th, sh, ft, drop, fwd, &ahead)) {
+            ++g_rsBentN;
+            RsMin(g_rsKneeMin, ahead);
+        }
+        W(L.hip[s]) = th;
+        W(L.knee[s]) = sh;
+        W(L.ankle[s]) = ft;
+        for (int i = 0; i < L.nUnder[s]; ++i) {
+            const int j = L.under[s][i];
+            if (!fl || (fl[j] & 0x43) == 0x43) W(j) = Mul(Lc(j), W(L.underParent[s][i]));
+        }
+    }
+    g_rsLegsBent = bend;
+    if (fresh) RsLog();
+}
+}  // namespace
+
+void BodyHeadAsk(const Mat4& center, const Mat4& base, bool active) {
+    static bool leanOn = true, crouchOn = true, logged = false;
+    static ULONGLONG readAt = 0;
+    const ULONGLONG t = GetTickCount64();
+    if (!readAt || t - readAt > 1000) {
+        readAt = t;
+        const bool l = config::GetFloat("body_follows_head", 1.f) > 0.5f, c = config::GetFloat("physical_crouch", 1.f) > 0.5f;
+        if (!logged || l != leanOn || c != crouchOn)
+            Log("fp: the body follows the head %s, physical crouch %s (body_follows_head / physical_crouch, Detroit VR's rules)",
+                l ? "ON" : "off", c ? "ON" : "off");
+        logged = true;
+        leanOn = l;
+        crouchOn = c;
+    }
+    float lx = 0.f, lz = 0.f, cr = 0.f;
+    if (active && (leanOn || crouchOn)) {
+        const roomscale::HeadAsk ask = roomscale::HeadAskFrom(center, crouchOn);
+        if (ask.valid) {
+            if (leanOn) {  // the base's frame -> world (its rows: right, up, back)
+                lx = ask.lean.x * base.m[0][0] + ask.lean.z * base.m[2][0];
+                lz = ask.lean.x * base.m[0][2] + ask.lean.z * base.m[2][2];
+            }
+            cr = ask.crouch;
+        }
+    }
+    g_rsLeanX = lx;
+    g_rsLeanZ = lz;
+    g_rsCrouch = cr;
+    g_rsAskAt = t;
+}
+
 void __fastcall hk_LocalToWorld(uint8_t* skel, uint8_t* local, float* root, char flag) {
     t_passCaller = (uintptr_t)_ReturnAddress();
     t_passFlag = flag;
@@ -6807,6 +7012,26 @@ void __fastcall hk_LocalToWorld(uint8_t* skel, uint8_t* local, float* root, char
                 eyeShift = true;
             }
         }
+        // [ROOMSCALE 2026-12-09] Detroit VR's body under the head (BodyHeadAsk above): gameplay F1 - the drawn body moved by the
+        // headset's horizontal lean and down by the physical crouch (capped where a leg cannot follow, the last fresh pass's
+        // measure); the legs are bent back onto the floor after the pass (RsBendLegs). A fresh pass only: one fed its own drawn
+        // root already carries both. Reverse: docs/reverse_bodyfollow_20261209/README.md
+        float rsDrop = 0.f;
+        if (FpMode() == 1) {
+            if (heroFresh) {
+                float rlx = 0.f, rlz = 0.f;
+                rsDrop = RsAsk(&rlx, &rlz);
+                if (rlx != 0.f || rlz != 0.f || rsDrop > 0.f) {
+                    ldx += rlx;
+                    ldz += rlz;
+                    ldy -= rsDrop;
+                    eyeShift = true;
+                }
+                g_rsDropApplied = rsDrop;
+            } else {
+                rsDrop = g_rsDropApplied.load();
+            }
+        }
         const bool lockRoot = heldRoot || eased || eyeShift;
         // D-174 (owner: "maybe it's the code that turns my body where I look, and the flame counts as body?"; owner: one
         // flame copy stays at one point and stretches / moves when I turn with the HEAD, the other sits on the handle):
@@ -6854,6 +7079,8 @@ void __fastcall hk_LocalToWorld(uint8_t* skel, uint8_t* local, float* root, char
         } else {
             o_LocalToWorld(skel, (uint8_t*)(t_passLocal = FreezeLocal(skel, local)), root, flag);
         }
+        // [ROOMSCALE 2026-12-09] the physical crouch's legs (Detroit solveCrouchLegs, fp/roomscalerules.h) on this pass
+        if (FpMode() == 1 || g_rsLegsBent.load()) RsBendLegs(skel, FpMode() == 1 ? rsDrop : 0.f, heroFresh, root);
         AcquireSRWLockExclusive(&g_rootLock);
         g_renderRoot[0] = root[12]; g_renderRoot[1] = root[13]; g_renderRoot[2] = root[14];
         memcpy(&g_renderRootM, root, sizeof(Mat4));  // D-229j

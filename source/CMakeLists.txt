@@ -130,6 +130,29 @@ target_compile_definitions(welcome_preview PRIVATE UNICODE _UNICODE NOMINMAX WIN
 target_compile_options(welcome_preview PRIVATE /utf-8)
 target_link_libraries(welcome_preview PRIVATE windowscodecs ole32 d2d1 dwrite)
 
+# D-338: compasstest.exe runs src/stereo/compasshead.h (the HUD compass by the head) with the layout's own heading maths and
+# runs the camera-read stub's bytes. compasstest <out folder>; build target compasstest (developer tree only: not mirrored)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/compasstest/compasstest.cpp")
+  add_executable(compasstest EXCLUDE_FROM_ALL tools/compasstest/compasstest.cpp)
+  target_compile_options(compasstest PRIVATE /utf-8)
+endif()
+# [ROOMSCALE 2026-12-09] D-339: roomscaletest.exe runs src/fp/roomscalerules.h (the body follows the head + physical crouch,
+# Detroit VR's rules) on modelled head poses and Kratos' legs (data/legrig_kratos.txt from tools/re/bodyfollow_2018.py export).
+# roomscaletest <legrig_kratos.txt> <out csv>; build target roomscaletest (developer tree only: not mirrored)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/roomscaletest/roomscaletest.cpp")
+  add_executable(roomscaletest EXCLUDE_FROM_ALL tools/roomscaletest/roomscaletest.cpp)
+  target_compile_options(roomscaletest PRIVATE /utf-8)
+  target_compile_features(roomscaletest PRIVATE cxx_std_17)
+endif()
+# D-341: screenprojtest.exe checks src/vr/screenproj.h (the 2D screen drawn into the eye images, SteamVR 2.19's quad-only
+# frame lag) against an independent pinhole projection and writes both eyes' picture. screenprojtest <out folder>; build
+# target screenprojtest (developer tree only: not mirrored)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/screenprojtest/screenprojtest.cpp")
+  add_executable(screenprojtest EXCLUDE_FROM_ALL tools/screenprojtest/screenprojtest.cpp)
+  target_compile_options(screenprojtest PRIVATE /utf-8)
+  target_compile_features(screenprojtest PRIVATE cxx_std_17)
+endif()
+
 # Local developer tools (git-ignored dev/ folder, never part of the release) - built only where the folder exists
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dev/CMakeLists.txt")
   add_subdirectory(dev)

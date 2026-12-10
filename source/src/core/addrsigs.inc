@@ -75,6 +75,8 @@
 {0x1408a54b0ull, 0, 0, 0, 0, "4c 8b dc 55 41 54 41 55 41 56 41 57 49 8d ab 08 ff ff ff"},  // src\fp\combat.cpp
 {0x1408a64f0ull, 0, 0, 0, 0, "48 8b c4 48 89 58 18 48 89 78 20 55 41 54 41 55"},  // src\fp\combat.cpp
 {0x1408a6bc0ull, 0, 0, 0, 0, "48 8b c4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 8d 68 a9"},  // src\fp\combat.cpp
+{0x1408aa670ull, 0, 0, 0, 0, "48 8b c4 55 41 54 41 55 41 56 41 57 48 8d a8 08 fa ff ff"},  // src\stereo\mutate.cpp
+{0x1408aa76dull, 0, 0, 0, 0, "48 8b 05 ?? ?? ?? ?? 0f 10 80 a0 0a 00 00 0f 29 85 40 02 00 00"},  // src\stereo\mutate.cpp
 {0x1408d2e60ull, 0, 0, 0, 0, "4c 8b dc 57 48 81 ec e0 00 00 00 41 0f 29 73 e8 48 8b 05 ?? ?? ?? ??"},  // src\diag\crashlog.cpp
 {0x140914950ull, 0, 0, 0, 0, "48 89 5c 24 10 48 89 74 24 18 57 48 83 ec 20 f7 41 44 00 02 00 00"},  // src\fp\combat.cpp
 {0x14094b75eull, 0, 0, 0, 0, "3d 00 10 00 00 73 ?? 48 8d 15 ?? ?? ?? ?? 8b c0 48 03 c0 48 89 34 c2"},  // src\stereo\lodprobe.cpp
@@ -150,6 +152,7 @@
 {0x1422989a0ull, 1, 3, 7, 0, "0f c1 0d ?? ?? ?? ?? c3 cc cc cc cc"},  // src\stereo\r1.cpp
 {0x1422989c0ull, 1, 2, 6, 0, "8d 3d ?? ?? ?? ?? 0f 1f 40 00 48 63 05 ?? ?? ?? ??"},  // src\stereo\eyes.cpp
 {0x1422a93c0ull, 1, 2, 6, 0, "39 1d ?? ?? ?? ?? 76 ?? 48 89 7c 24 30"},  // src\stereo\eyes.cpp, src\stereo\r1.cpp
+{0x1422a93d0ull, 1, 2, 6, 0, "8b 05 ?? ?? ?? ?? 0f 57 e4 8b 75 28"},  // src\stereo\mutate.cpp
 {0x1422a9870ull, 1, 2, 6, 0, "8b 0d ?? ?? ?? ?? 4c 8b fb 48 3b eb"},  // src\stereo\lodprobe.cpp
 {0x1422a98c0ull, 1, 2, 6, 0, "8d 05 ?? ?? ?? ?? 4c 8b 08 45 33 ed"},  // src\fp\body.cpp
 {0x1422ade90ull, 1, 2, 6, 0, "89 3d ?? ?? ?? ?? c6 05 ?? ?? ?? ?? 00"},  // src\stereo\r1.cpp
@@ -195,7 +198,7 @@
 {0x142d4e5f0ull, 1, 2, 6, 0, "8b 1d ?? ?? ?? ?? 48 8b d7 48 8b cb"},  // src\stereo\mutate.cpp
 {0x142d50670ull, 1, 2, 6, 0, "8b 0d ?? ?? ?? ?? 0f 4c 15 ?? ?? ?? ??"},  // src\stereo\eyes.cpp, src\stereo\r1.cpp
 {0x142d50678ull, 1, 2, 6, 0, "8b 05 ?? ?? ?? ?? 8b 91 98 00 00 00"},  // src\stereo\r1.cpp
-{0x143e60c04ull, 1, 3, 7, 0, "0f b6 0d ?? ?? ?? ?? b9 04 00 00 00"},  // src\stereo\dlsseyes.cpp
+{0x143e60c04ull, 1, 3, 7, 0, "0f b6 0d ?? ?? ?? ?? b9 04 00 00 00"},  // src\stereo\dlsseyes.cpp, src\stereo\stereocheck.cpp
 {0x143e60c18ull, 1, 3, 7, 0, "0f 4c 0d ?? ?? ?? ?? eb ?? 83 fe 04"},  // src\stereo\dlsseyes.cpp
 {0x144f97f98ull, 1, 2, 6, 0, "89 0d ?? ?? ?? ?? 48 8b 00 48 89 05 ?? ?? ?? ??"},  // src\stereo\r1.cpp
 {0x144fa8838ull, 1, 2, 6, 0, "89 05 ?? ?? ?? ?? 48 8b 44 24 58 48 8b 00"},  // src\stereo\r1.cpp

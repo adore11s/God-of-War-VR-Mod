@@ -87,6 +87,14 @@ void SetBodyPivot(float right, float back);
 // D-114: gameplay first person - the drawn body moved by this (game object frame: right, back, metres) so its eye stays
 // under the view whatever the stance; 0, 0 = none
 void SetBodyEyeShift(float right, float back);
+// [ROOMSCALE 2026-12-09] (ported from the GoW Ragnarok VR mod; Detroit VR's rules, fp/roomscalerules.h): game thread, every
+// head-camera update (stereo/mutate.cpp HeadCameraIntoViewA) with the headset centre against its re-centered place
+// (stereo::HeadcamCenter, before the walls' push) and the view's base (rows right / up / back in the world). `active` (gameplay
+// first person, the body turning with the head - not in the boat, a body-locked interaction, climbing / rowing by hand): the
+// drawn body is moved by the headset's horizontal lean (<= 0.5 m) and lowered by the physical crouch, its legs bent back onto
+// the floor (the hero's world pass). gowvr.ini body_follows_head / physical_crouch (read live; 0 = off). Render only: the
+// game's Kratos, his collision and animation are unchanged. Reverse: docs/reverse_bodyfollow_20261209/README.md
+void BodyHeadAsk(const Mat4& center, const Mat4& base, bool active);
 void BodyPivot(float* right, float* back);  // the eye pivot in the game object's frame (right, back)
 float ViewYaw();
 // a snap turn: the drawn body turns by `delta` (radians, the view yaw's sense) at once (mutate.cpp CamSync)

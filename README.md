@@ -23,6 +23,7 @@ Play **God of War (2018, PC)** in VR. Every frame is drawn in true 3D for each e
 **First person** (only playing in third person? Skip this part: your controllers work like a gamepad)
 
 - **First person on / off:** hold your right hand next to your head and press **○ (PS VR2) / B (Meta Quest, Index)**. Press it while walking for gameplay, or during a cutscene for cutscenes. By default it is on for gameplay and off for cutscenes (also in the VR settings panel). You can see your whole body.
+- **Your body follows your head:** lean or step and Kratos' body moves under you; crouch for real and he crouches too.
 - **Motion controls:**
   - **Fists:** light attacks.
   - **Leviathan Axe:** light attacks, throwing and recalling (**right grip** or **△ / Y**).
@@ -32,6 +33,7 @@ Play **God of War (2018, PC)** in VR. Every frame is drawn in true 3D for each e
 - **Finger detection.** Hover your fingers over the grip buttons and Kratos' fingers curl.
 - **Health and Spartan Rage bars** above your **left hand** (while the game shows them).
 - **3D audio:** sounds follow your head.
+- **The HUD compass** shows where your head looks (first and third person).
 - **You can feel walls.** Touching a wall makes your controllers vibrate, and your hands and head can't go through walls.
 - **Finishers** play in third person; first person can be picked in the VR settings panel.
 - **In the VR settings panel:** smooth or snap turning; motion controls on or off (off: the controllers work like a gamepad); axe weight (the axe trails your hand like a heavy weapon); manual climbing (grip walls, ledges, ropes and chains and pull yourself along); manual rowing (row the boat with the paddle in both hands); compass Always or Head (Head: only while your left hand is at the left side of your head).
