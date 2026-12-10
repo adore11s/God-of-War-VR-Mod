@@ -1110,6 +1110,10 @@ void CombatFinisherPressed() {
 void CombatFinisherCancel() {
     if (g_finisherUntil.load() > GetTickCount64() && !HeroInSyncMove()) g_finisherUntil = 0;
 }
+bool CombatR3Recent(ULONGLONG ms) {
+    const ULONGLONG at = g_finisherAt.load();
+    return at && GetTickCount64() - at < ms;
+}
 bool CombatInOwnFollowUp() { return g_ownFollowUp.load(); }
 unsigned long long CombatLastAttackStartMs() { return g_lastAttackAt.load(); }
 void CombatHitRadius(float m) {
@@ -2028,6 +2032,110 @@ void CombatTick() {
         // the push: from nudge_after_ms into the attack while it plays, and after it only while the stance shows
         g_nudge = holding && !animated && g_attackHold.load() &&
                   ((!endT && (float)(now - attT0) >= nudgeAfter) || (endT && g_inStance.load())) ? nudgeAmt : 0.f;
+        // D-342 (a player, Quest 2, 2026-12-10: "the 3rd person character angle is not synchronised with 1st person, and
+        // sometimes ledge climbing is not active because of that: I can't climb up, I press B near the head and see the
+        // character actually looking the other way, usually opposite, over my back; getting stuff from the floor is also
+        // affected"; his log: standing, the game's facing 60 - 176 deg from the view for seconds - 20 "standing, game
+        // facing" lines): standing, only the DRAWN body turned with the head (D-014) - the game's Kratos kept the facing of
+        // his last walk / attack, and the game's ledge / pick-up / interaction checks use that facing. Now, standing in
+        // gameplay F1 (sticks at rest, not moving, no attack / stance / sync move / hit reaction, not aiming, not
+        // body-locked, boat, cutscene, climbing or rowing by hand), a game facing > 20 deg off the view for 0.3 s is set to
+        // the view, turned about the view's eye like D-066's attack aim (the view does not move, and the drawn body
+        // neither - it already stands there). The new spot is cast against the world first (WallsStep): blocked = not
+        // turned this time. gowvr.ini standing_facing 0 = off (read live)
+        {
+            static ULONGLONG offSince = 0, lastWrite = 0, checkAt = 0, sumAt = 0;
+            static float wroteYaw = 0.f, maxTurn = 0.f;
+            static uint64_t turns = 0, kept = 0, undone = 0, walled = 0, sumTurns = 0, sumWalled = 0;
+            static bool wasOn = true;
+            auto wrap = [](float a) {
+                while (a > 3.14159265f) a -= 6.2831853f;
+                while (a < -3.14159265f) a += 6.2831853f;
+                return a;
+            };
+            const bool on = config::GetFloat("standing_facing", 1.f) > 0.5f;
+            if (on != wasOn) {
+                wasOn = on;
+                Log("combat: standing, the game's Kratos turns with the view %s (standing_facing, D-342)", on ? "ON" : "OFF");
+            }
+            bool aimingNow = false;
+            const bool follow = BodyFollowState(&aimingNow);
+            const char* an = anim ? anim : "";
+            const bool hitNow = (ActiveMoveHash() && IsHitReactionMove(an)) || IsHitReactionMove(prim);
+            // the game's facing measured (else BodyFollowYaw returned before taking this frame's view yaw - ViewYaw stale)
+            float gpS[3], gyS = 0.f;
+            const bool haveRoot = GameRoot(gpS, &gyS);
+            const bool standing = on && haveRoot && FpMode() == 1 && follow && !aimingNow && !holding && !attack && !syncMove &&
+                                  !g_busy.load() && !hitNow && !bladesFree && sm < 0.2f && !HeroMoving() && !InBoat() &&
+                                  !InCinematic() && !ContextBodyLocked() && !ManualClimbActive() && !ManualRowActive();
+            float* c = standing || checkAt ? ControllerPos() : nullptr;
+            // did the game keep the facing written 0.5 s ago (Kratos still standing)?
+            if (checkAt && now >= checkAt) {
+                checkAt = 0;
+                if (c && standing) {
+                    const float dv = fabsf(wrap(c[(0x430 - 0x410) / 4] - wroteYaw)) * 57.2958f;
+                    if (dv < 10.f) {
+                        ++kept;
+                    } else if (++undone <= 20) {
+                        Log("combat: standing facing - the game turned Kratos %.0f deg away from the written facing within 0.5 s "
+                            "(%s / %s) (D-342)", dv, prim[0] ? prim : "-", an[0] ? an : "-");
+                    }
+                }
+            }
+            if (standing && c) {
+                float* yp = c + (0x430 - 0x410) / 4;
+                const float gy0 = yp[0], vy = ViewYaw();
+                const float off = std::isfinite(gy0) && std::isfinite(vy) ? wrap(vy - gy0) : 0.f;
+                if (fabsf(off) > 20.f * 0.0174533f) {
+                    if (!offSince) offSince = now;
+                } else {
+                    offSince = 0;
+                }
+                if (offSince && now - offSince >= 300 && now - lastWrite >= 300) {
+                    lastWrite = now;
+                    float kR = 0.f, kB = 0.f;
+                    BodyPivot(&kR, &kB);
+                    const float ex = c[0] + cosf(gy0) * kR + sinf(gy0) * kB, ez = c[2] - sinf(gy0) * kR + cosf(gy0) * kB;
+                    const float nx = ex - (cosf(vy) * kR + sinf(vy) * kB), nz = ez - (-sinf(vy) * kR + cosf(vy) * kB);
+                    const float y = gpS[1];
+                    const float from[3] = {c[0], y, c[2]}, to[3] = {nx, y, nz};
+                    float got[3];
+                    if (!WallsStep(from, to, got)) {
+                        ++walled;
+                        ++sumWalled;
+                        if (walled <= 10)
+                            Log("combat: standing facing - not turned: the eye turn would move Kratos %.2f m into a wall / "
+                                "off a ledge (game facing %.0f, view %.0f deg) (D-342)",
+                                sqrtf((nx - c[0]) * (nx - c[0]) + (nz - c[2]) * (nz - c[2])), gy0 * 57.2958f, vy * 57.2958f);
+                    } else {
+                        yp[0] = vy;
+                        c[0] = nx;
+                        c[2] = nz;
+                        wroteYaw = vy;
+                        checkAt = now + 500;
+                        offSince = 0;
+                        ++turns;
+                        ++sumTurns;
+                        maxTurn = fmaxf(maxTurn, fabsf(off) * 57.2958f);
+                        if (turns <= 10)
+                            Log("combat: standing - the game's Kratos turned to the view (game facing %.0f -> %.0f deg, turned "
+                                "about the eye, moved %.2f m; %s) (D-342)", gy0 * 57.2958f, vy * 57.2958f,
+                                sqrtf((nx - from[0]) * (nx - from[0]) + (nz - from[2]) * (nz - from[2])), prim[0] ? prim : "-");
+                    }
+                }
+            } else {
+                offSince = 0;
+            }
+            if (now - sumAt >= 30000 && (sumTurns || sumWalled)) {
+                sumAt = now;
+                Log("combat: standing facing, 30 s - turned %llu times (up to %.0f deg), %llu not (wall / ledge); total %llu, "
+                    "kept %llu, the game turned it back %llu (D-342)", (unsigned long long)sumTurns, maxTurn,
+                    (unsigned long long)sumWalled, (unsigned long long)turns, (unsigned long long)kept,
+                    (unsigned long long)undone);
+                sumTurns = sumWalled = 0;
+                maxTurn = 0.f;
+            }
+        }
     }
 
     static Policy lastP = Policy::None;

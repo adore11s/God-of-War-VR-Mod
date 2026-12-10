@@ -151,6 +151,12 @@ struct CamSync {
     float alignLeft = 0.f, alignStuck = 0.f;
     double alignSince = 0.0;
     uint64_t aligns = 0;
+    // D-342: the standing catch-up (the game camera brought to the head while Kratos stands) - a gentler stick (lock-on
+    // flicks), stopped when the camera jumps (a lock-on target switch), then paused
+    float alignCap = 1.f;
+    bool autoAlign = false;
+    double autoOffSince = 0.0, autoPauseUntil = 0.0;
+    uint64_t autoAligns = 0;
 };
 CamSync g_cs;
 std::atomic<bool> g_camSyncOn{false};                 // steering outside aiming (gowvr.ini camsync)
@@ -244,9 +250,12 @@ float CamSyncYaw(float camYaw, float camPitch, float hmdYaw, float hmdPitch, boo
         const float dy = (g_cs.sign != 0.f ? g_cs.sign : -1.f) * (float)n * input::SnapStepRad();
         g_cs.renderYaw = WrapPi(g_cs.renderYaw + dy);
         fp::BodySnapYaw(dy);
+        if (g_cs.autoAlign) g_cs.alignLeft = 0.f;  // D-342: a standing catch-up's rest is measured again later
         g_cs.alignLeft += dy;  // the game camera follows in the background (below)
         g_cs.alignSince = now;
         g_cs.alignStuck = 0.f;
+        g_cs.autoAlign = false;
+        g_cs.alignCap = 1.f;
         static int snapLogs = 0;
         if (snapLogs++ < 5) Log("turning: snap %+d x %.0f deg (view and body turned %.0f deg)", n, input::SnapStepRad() * 57.2958f, dy * 57.2958f);
     }
@@ -315,6 +324,8 @@ float CamSyncYaw(float camYaw, float camPitch, float hmdYaw, float hmdPitch, boo
                 g_cs.alignLeft = off;
                 g_cs.alignSince = now;
                 g_cs.alignStuck = 0.f;
+                g_cs.autoAlign = false;
+                g_cs.alignCap = 1.f;
                 static int realigns = 0;
                 if (realigns++ < 20)
                     Log("camsync: body-locked move over - the game camera turned back toward the view (%.0f deg) (D-251)",
@@ -328,7 +339,26 @@ float CamSyncYaw(float camYaw, float camPitch, float hmdYaw, float hmdPitch, boo
     // D-245: a physical pad's right stick or the mouse turning the camera is the player turning too (the view follows;
     // no steering against it) - it was only the VR stick, so with those the F1 view did not turn and aiming fought them
     const bool extLook = input::ExternalLookActive();
+    // D-342: the standing catch-up's own steering made the game camera jump (a lock-on target switch, not the player):
+    // stop it and pause it for 15 s; the view does not turn with that jump
+    if (g_cs.autoAlign && g_cs.alignLeft != 0.f && !g_cs.stickHeld && !extLook && fabsf(d) > 0.35f) {
+        g_cs.alignLeft = 0.f;
+        g_cs.autoAlign = false;
+        g_cs.alignCap = 1.f;
+        g_cs.autoPauseUntil = now + 15.0;
+        static int logs = 0;
+        if (logs++ < 20)
+            Log("camsync: standing catch-up stopped - the game camera jumped %.0f deg (lock-on target switch?), paused 15 s "
+                "(D-342)", d * 57.2958f);
+        input::SetCameraSyncStick(0.f, 0.f);
+        return g_cs.renderYaw;
+    }
     if (g_cs.stickHeld || extLook || fabsf(d) > 0.35f) {  // the player turns (or a quick turn / cut): the view turns with it
+        if (g_cs.autoAlign) {  // D-342: the player (or a cut) turns - the standing catch-up is measured again later
+            g_cs.alignLeft = 0.f;
+            g_cs.autoAlign = false;
+            g_cs.alignCap = 1.f;
+        }
         if (fabsf(rx) > 0.05f || extLook || (fabsf(d) > 0.35f && !traversal)) g_cs.renderYaw = WrapPi(g_cs.renderYaw + d);
         {   // D-316: which kind of follow moved the view (a camera jump without the player's stick = a cut / game turn)
             static int logs = 0;
@@ -380,15 +410,56 @@ float CamSyncYaw(float camYaw, float camPitch, float hmdYaw, float hmdPitch, boo
                 Log("camsync: snap catch-up %s (%.0f deg left, %llu)",
                     g_cs.alignStuck > 0.3f ? "stopped - the camera does not answer" : "done", g_cs.alignLeft * 57.2958f,
                     (unsigned long long)g_cs.aligns);
+            if (g_cs.autoAlign && g_cs.alignStuck > 0.3f) g_cs.autoPauseUntil = now + 5.0;  // D-342: no retry at once
             g_cs.alignLeft = 0.f;
+            g_cs.autoAlign = false;
+            g_cs.alignCap = 1.f;
+        }
+    }
+    const bool steerYaw = aiming || g_camSyncOn.load();
+    // D-342 (a player: "the 3rd person character angle is not synchronised with 1st person - ledge climbing is not active
+    // because of that"): standing, the game camera stayed where the last stick turn / walk left it while the player turned
+    // the headset (or snapped, and the snap's catch-up gave up), up to 176 deg off - and the game's traversal prompts /
+    // look-at / jumps read that camera (D-251). Standing in gameplay F1 (not aiming, sticks at rest, not moving, no attack,
+    // not body-locked / traversing, climbing or rowing by hand, no R3 - lock-on / finisher - in the last 10 s), a game
+    // camera > 45 deg off the head for 0.8 s is brought to the head in the background like the snap's catch-up (steering
+    // only, the view does not move), at most 0.6 stick (a full flick switches lock-on targets). gowvr.ini
+    // standing_camera 0 = off (read live); camsync 1 steers always, as before
+    {
+        const bool on = config::GetFloat("standing_camera", 1.f) > 0.5f;
+        float plx = 0.f, ply = 0.f;
+        input::PlayerLeftStick(&plx, &ply);
+        const float lsx = in.focused && in.hand[0].active ? in.hand[0].stick[0] : 0.f;
+        const float lsy = in.focused && in.hand[0].active ? in.hand[0].stick[1] : 0.f;
+        const bool standing = !fp::HeroMoving() && plx * plx + ply * ply < 0.04f && lsx * lsx + lsy * lsy < 0.04f;
+        const float errA = WrapPi(g_cs.renderYaw + hmdYaw - camYaw);
+        const bool can = on && !steerYaw && !aiming && g_cs.alignLeft == 0.f && now >= g_cs.pauseUntil &&
+                         now >= g_cs.autoPauseUntil && standing && !traversal && !fp::ContextBodyLocked() &&
+                         !fp::CombatBusy() && !fp::CombatR3Recent(10000) && !fp::ManualClimbActive() &&
+                         !fp::ManualRowActive();
+        if (can && fabsf(errA) > 45.f * 0.0174533f) {
+            if (g_cs.autoOffSince == 0.0) g_cs.autoOffSince = now;
+            if (now - g_cs.autoOffSince >= 0.8) {
+                g_cs.autoOffSince = 0.0;
+                g_cs.alignLeft = errA;
+                g_cs.alignSince = now;
+                g_cs.alignStuck = 0.f;
+                g_cs.autoAlign = true;
+                g_cs.alignCap = 0.6f;
+                if (++g_cs.autoAligns <= 20 || g_cs.autoAligns % 50 == 0)
+                    Log("camsync: standing - the game camera is brought to the head (%.0f deg off) (%llu, D-342)",
+                        errA * 57.2958f, (unsigned long long)g_cs.autoAligns);
+            }
+        } else {
+            g_cs.autoOffSince = 0.0;
         }
     }
     if (g_cs.alignLeft != 0.f && !aiming && now >= g_cs.pauseUntil) {
         g_cs.prevErr = WrapPi(g_cs.renderYaw + hmdYaw - camYaw) * 57.2958f;
-        input::SetCameraSyncStick(StickFor(g_cs.alignLeft * 57.2958f, csSign), 0.f);
+        const float sx = StickFor(g_cs.alignLeft * 57.2958f, csSign);
+        input::SetCameraSyncStick(fmaxf(-g_cs.alignCap, fminf(g_cs.alignCap, sx)), 0.f);
         return g_cs.renderYaw;
     }
-    const bool steerYaw = aiming || g_camSyncOn.load();
     float err = WrapPi(g_cs.renderYaw + hmdYaw - camYaw) * 57.2958f;  // head's world yaw vs the game camera
     // a snap's catch-up still running: the far side of 180 deg is the way the snap went, not the shorter-looking one
     if (g_cs.alignLeft != 0.f && fabsf(err) > 90.f && err * g_cs.alignLeft < 0.f) err += g_cs.alignLeft > 0.f ? 360.f : -360.f;

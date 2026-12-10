@@ -79,6 +79,7 @@ Mat4* WorldCache(int i);
 // game's own facing while walking); inactive: eases back to the game's facing and releases. Applied by turning the
 // root matrix of the hero's local->world passes (the game rebuilds obj+0x60 every frame).
 void BodyFollowYaw(float viewYaw, bool active, bool aiming);
+bool BodyFollowState(bool* aiming);  // D-342: gameplay F1 body follow active (not body-locked) at the last view update
 // The hero object's pose as the game built it / as the pose was built with our facing (position, yaw), from the last
 // world pass. The rendered body turns about the eye pivot set here (object frame: right, back).
 bool GameRoot(float pos[3], float* yaw);

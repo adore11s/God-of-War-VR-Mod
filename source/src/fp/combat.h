@@ -43,6 +43,7 @@ bool CombatInStance();                  // the game's post-attack "delay stance"
 bool CombatHeroIdle();                  // D-078: Kratos' primary animation is a plain idle (no stance, no move)
 void CombatFinisherPressed();           // D-080 / D-154: R3 sent (stun finisher / lock-on): no attack hold until it is done
 void CombatFinisherCancel();            // D-154: a swing - the R3 was a lock-on, holds are back
+bool CombatR3Recent(unsigned long long ms);  // D-342: R3 (finisher / lock-on) sent within the last ms
 bool CombatInOwnFollowUp();             // D-154: one of Kratos' own attack follow-ups (cs*: the axe stuck in the enemy ...)
 unsigned long long CombatLastAttackStartMs();  // D-154: GetTickCount64 of the last attack move start (0 = none)
 void CombatHitProbe(bool on);           // D-080 diagnostic "hitprobe on|off": stacks of the hit-data builders

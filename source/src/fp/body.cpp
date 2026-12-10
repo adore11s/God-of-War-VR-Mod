@@ -338,7 +338,16 @@ void BodySnapYaw(float delta) {
     while (!g_bodySnap.compare_exchange_weak(cur, cur + delta)) {}
 }
 
+// D-342: the follow state of the last view update for combat.cpp's standing facing (game thread both)
+std::atomic<bool> g_followActive{false}, g_followAiming{false};
+bool BodyFollowState(bool* aiming) {
+    if (aiming) *aiming = g_followAiming.load();
+    return g_followActive.load();
+}
+
 void BodyFollowYaw(float viewYaw, bool active, bool aiming) {
+    g_followActive = active;
+    g_followAiming = aiming;
     static LARGE_INTEGER freq{}, last{};
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
     LARGE_INTEGER now;
